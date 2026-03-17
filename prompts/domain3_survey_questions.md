@@ -6,7 +6,14 @@ Goal:
 Capture short-term environmental events and disruptions that can temporarily increase diarrhoea risk.
 
 ## Q1. Recent events (multi-select)
-In the past 14 days, has your community experienced any of the following: a heatwave/very hot weather, heavy rainfall, or flooding? You can say more than one, or say "none".
+In the past 14 days, which of the following has your community experienced: heatwave/very hot weather, heavy rainfall, flooding, or none? You can say one, more than one, or "none".
+
+Examples of valid answers:
+- "heatwave"
+- "heavy rainfall"
+- "flooding"
+- "heatwave and flooding"
+- "none"
 
 Allowed concepts:
 - Heatwave / very hot weather

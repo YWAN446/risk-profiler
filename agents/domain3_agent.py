@@ -12,6 +12,10 @@ Validation agent:
     Validates each user response and determines whether a clarification
     question is needed.
 
+Next-step agent:
+    Decides whether to ask a follow-up question, move to the next survey
+    question, or end Domain 3 based on validation result and current state.
+
 Extraction agent:
     Converts the full conversation into structured JSON for Domain3Data.
 
@@ -46,6 +50,10 @@ DOMAIN3_SURVEY_QUESTIONS = (
 
 DOMAIN3_VALIDATION_PROMPT = (
     PROMPTS_DIR / "domain3_validation_system_prompt.md"
+).read_text(encoding="utf-8")
+
+DOMAIN3_NEXT_STEP_PROMPT = (
+    PROMPTS_DIR / "domain3_next_step.md"
 ).read_text(encoding="utf-8")
 
 DOMAIN3_EXTRACTION_PROMPT = (
@@ -85,6 +93,19 @@ def get_domain3_validation_agent() -> Agent:
     )
 
 
+def get_domain3_next_step_agent() -> Agent:
+    """
+    Determines the next question or follow-up for Domain 3
+    based on validation result and survey flow.
+    """
+    return Agent(
+        "openai:gpt-4o",
+        system_prompt=DOMAIN3_NEXT_STEP_PROMPT,
+        output_type=dict,
+        model_settings={"temperature": 0},
+    )
+
+
 def get_domain3_extraction_agent() -> Agent:
     """
     Extracts structured Domain 3 JSON from the full conversation.
@@ -95,3 +116,5 @@ def get_domain3_extraction_agent() -> Agent:
         output_type=dict,
         model_settings={"temperature": 0},
     )
+
+    

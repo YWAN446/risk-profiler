@@ -17,16 +17,17 @@ from models.domain1 import Domain1Data
 
 from agents.domain2_agent import (
     get_domain2_conversation_agent,   # optional (kept for compatibility)
-    get_domain2_validation_agent,     # ✅ used
-    get_domain2_extraction_agent,     # ✅ used
+    get_domain2_validation_agent,     # used
+    get_domain2_extraction_agent,     # used
 )
 from models.domain2 import Domain2SurveyDeps, Domain2Data
 
-# ✅ Domain 3
+# Domain 3
 from agents.domain3_agent import (
     get_domain3_conversation_agent,   # optional (kept for compatibility)
-    get_domain3_validation_agent,     # ✅ used
-    get_domain3_extraction_agent,     # ✅ used
+    get_domain3_validation_agent,     # used
+    get_domain3_next_step_agent,      # add
+    get_domain3_extraction_agent,     # used
 )
 from models.domain3 import Domain3SurveyDeps, Domain3Data
 
@@ -60,8 +61,8 @@ DOMAIN2_QUESTIONS = {
 # Domain 3 scripted questions
 # -----------------------------
 DOMAIN3_QUESTIONS = {
-    "Q1": "In the past 14 days, has your community experienced any of the following: a heatwave/very hot weather, heavy rainfall, or flooding? You can say more than one, or say 'none'.",
-    "Q2": "About when did the MOST RECENT event happen? Please give a date (YYYY-MM-DD) or how many days ago (0–14). If none, say 'none'.",
+    "Q1": 'In the past 14 days, which of the following has your community experienced: heatwave/very hot weather, heavy rainfall, flooding, or none? You can say one, more than one, or "none".',
+    "Q2": 'About when did the MOST RECENT event happen? Please give a date (YYYY-MM-DD) or how many days ago (0–14). If none, say "none".',
     "Q2a": "If you're not sure of the exact date, about how many days ago was it (0–14)?",
     "Q3": "In the past 14 days, have you heard of many people in your community having diarrhoea? Please answer Yes or No.",
     "Q4": "In the past 14 days, has your household had any water supply interruptions? Please answer Yes or No.",
@@ -172,33 +173,26 @@ def _q4_needs_followup(user_answer: str) -> bool:
     if not s:
         return True
 
-    # Clear "none / no place"
     neg_markers = ["no", "none", "don't have", "do not have", "without", "no designated"]
     place_markers = ["place", "station", "sink", "tap", "handwash", "hand wash", "washing hands"]
     if any(n in s for n in neg_markers) and any(p in s for p in place_markers):
-        return False  # can map to NONE
+        return False
 
-    # Clear soap+water
     if "soap" in s and any(w in s for w in ["water", "sink", "tap", "tippy", "station", "place"]):
         return False
 
-    # Clear water-only (explicit)
     if any(k in s for k in ["water only", "no soap", "without soap"]):
         return False
 
-    # If they mention water but not soap -> accept as water-only (no follow-up)
     if "water" in s and "soap" not in s:
         return False
 
-    # "sink/tap" without soap mention is ambiguous
     if any(k in s for k in ["sink", "tap"]) and "soap" not in s and "water" not in s:
         return True
 
-    # Very short affirmations / vague answers -> follow up
     if s in {"yes", "y", "yeah", "yup", "sure", "we do", "we have", "sometimes", "maybe"}:
         return True
 
-    # Otherwise: still likely ambiguous for mapping
     return True
 
 
@@ -213,11 +207,9 @@ def _infer_event_timing(user_answer: str):
     if not s:
         return None
 
-    # explicit none
     if s in {"none", "no", "n/a", "na"}:
         return {"most_recent_event_date": None, "event_recency_days": None}
 
-    # ISO date
     try:
         dt = s.split()[0]
         datetime.strptime(dt, "%Y-%m-%d")
@@ -225,7 +217,6 @@ def _infer_event_timing(user_answer: str):
     except Exception:
         pass
 
-    # days-ago
     import re
     m = re.search(r"\b(\d{1,2})\b", s)
     if m:
@@ -236,6 +227,53 @@ def _infer_event_timing(user_answer: str):
     return None
 
 
+def _infer_domain3_events(user_answer: str):
+    """
+    Deterministically parse Domain3 Q1 multi-select events.
+
+    Returns:
+        {
+            "recent_heatwave": bool | None,
+            "recent_heavy_rain": bool | None,
+            "recent_flood": bool | None,
+            "is_none": bool,
+            "has_any_specific_event": bool,
+        }
+    """
+    s = _norm(user_answer)
+    if not s:
+        return {
+            "recent_heatwave": None,
+            "recent_heavy_rain": None,
+            "recent_flood": None,
+            "is_none": False,
+            "has_any_specific_event": False,
+        }
+
+    if s in {"none", "no", "nothing", "nothing happened"}:
+        return {
+            "recent_heatwave": False,
+            "recent_heavy_rain": False,
+            "recent_flood": False,
+            "is_none": True,
+            "has_any_specific_event": False,
+        }
+
+    heat = any(k in s for k in ["heatwave", "very hot", "extreme heat", "hot weather", "heat"])
+    rain = any(k in s for k in ["heavy rain", "rainfall", "downpour", "strong rain", "monsoon"])
+    flood = any(k in s for k in ["flood", "flooding", "floodwater", "flood water", "water entered houses"])
+
+    has_any = any([heat, rain, flood])
+
+    return {
+        "recent_heatwave": True if heat else None,
+        "recent_heavy_rain": True if rain else None,
+        "recent_flood": True if flood else None,
+        "is_none": False,
+        "has_any_specific_event": has_any,
+    }
+
+
 class SurveySession:
     def __init__(self, domain_id: str):
         self.domain_id = domain_id
@@ -243,7 +281,6 @@ class SurveySession:
         self.result_data = None
 
         if domain_id == "domain1":
-            # ✅ Domain1 untouched logic
             self.conversation_agent = get_domain1_conversation_agent()
             self.extraction_agent = get_domain1_extraction_agent()
             self.deps = Domain1SurveyDeps()
@@ -254,8 +291,7 @@ class SurveySession:
             self.output_prefix = "domain1_survey"
 
         elif domain_id == "domain2":
-            # ✅ Domain2 validator + deterministic flow
-            self.conversation_agent = get_domain2_conversation_agent()  # optional
+            self.conversation_agent = get_domain2_conversation_agent()
             self.validation_agent = get_domain2_validation_agent()
             self.extraction_agent = get_domain2_extraction_agent()
 
@@ -265,24 +301,22 @@ class SurveySession:
             self.completion_template = _read_text(PROMPTS_DIR / "domain2_completion.md")
             self.output_prefix = "domain2_survey"
 
-            # state machine
             self.d2_qid = "Q1"
-            self.d2_followup_asked = False  # one follow-up max per question
+            self.d2_followup_asked = False
 
-            # validated answers (override extraction drift)
             self.d2_validated = {
                 "water_source": None,
-                "treats_water": None,                 # bool | None
-                "water_treatment_method": None,        # "boil"/"filter"/"chlorine"/etc
+                "treats_water": None,
+                "water_treatment_method": None,
                 "toilet_type": None,
                 "handwashing_station": None,
                 "washes_after_toilet": None,
             }
 
         elif domain_id == "domain3":
-            # ✅ Domain3 validator + deterministic flow (mirrors Domain2 style)
-            self.conversation_agent = get_domain3_conversation_agent()  # optional
+            self.conversation_agent = get_domain3_conversation_agent()
             self.validation_agent = get_domain3_validation_agent()
+            self.next_step_agent = get_domain3_next_step_agent()
             self.extraction_agent = get_domain3_extraction_agent()
 
             self.deps = Domain3SurveyDeps()
@@ -291,20 +325,18 @@ class SurveySession:
             self.completion_template = _read_text(PROMPTS_DIR / "domain3_completion.md")
             self.output_prefix = "domain3_survey"
 
-            # state machine
             self.d3_qid = "Q1"
-            self.d3_followup_asked = False  # one follow-up max per question
+            self.d3_followup_asked = False
 
-            # validated answers (override extraction drift)
             self.d3_validated = {
                 "recent_heatwave": None,
                 "recent_heavy_rain": None,
                 "recent_flood": None,
-                "most_recent_event_date": None,     # "YYYY-MM-DD"
-                "event_recency_days": None,         # int 0-14
-                "community_diarrhoea_outbreak": None,  # bool
-                "water_interruption": None,            # bool
-                "extended_water_storage": None,        # bool
+                "most_recent_event_date": None,
+                "event_recency_days": None,
+                "community_diarrhoea_outbreak": None,
+                "water_interruption": None,
+                "extended_water_storage": None,
             }
 
         else:
@@ -321,7 +353,6 @@ class SurveySession:
             self.deps.conversation_history.append(f"Agent: {msg}")
             return msg
 
-        # Domain1
         result = await self.conversation_agent.run(
             "Start the survey by greeting the respondent and then ask Q1.",
             deps=self.deps,
@@ -336,9 +367,6 @@ class SurveySession:
 
         self.deps.conversation_history.append(f"Respondent: {user_input}")
 
-        # -----------------------------
-        # Domain2: deterministic + validator
-        # -----------------------------
         if self.domain_id == "domain2":
             next_msg = await self._domain2_next(user_input)
             self.deps.conversation_history.append(f"Agent: {next_msg}")
@@ -350,9 +378,6 @@ class SurveySession:
 
             return next_msg
 
-        # -----------------------------
-        # Domain3: deterministic + validator
-        # -----------------------------
         if self.domain_id == "domain3":
             next_msg = await self._domain3_next(user_input)
             self.deps.conversation_history.append(f"Agent: {next_msg}")
@@ -364,9 +389,6 @@ class SurveySession:
 
             return next_msg
 
-        # -----------------------------
-        # Domain1: keep stable prompt flow
-        # -----------------------------
         transcript = "\n".join(self.deps.conversation_history)
         next_step_prompt = self.next_step_template.format(
             transcript=transcript,
@@ -390,31 +412,25 @@ class SurveySession:
     async def _domain2_next(self, user_input: str) -> str:
         qid = self.d2_qid
 
-        # ✅ Q2 branching is fully deterministic (do NOT rely on validator status for flow)
         if qid == "Q2":
-            tw = _infer_treats_water(user_input)  # True/False/None
+            tw = _infer_treats_water(user_input)
 
             if tw is None:
-                # unclear -> one follow-up max
                 if not self.d2_followup_asked:
                     self.d2_followup_asked = True
                     return "Please answer Yes or No. Do you treat your drinking water?"
-                # still unclear -> record NA and move on
                 self.d2_validated["treats_water"] = None
                 self.d2_followup_asked = False
                 self.d2_qid = "Q3"
                 return DOMAIN2_QUESTIONS["Q3"]
 
-            # record treats_water
             self.d2_validated["treats_water"] = tw
             self.d2_followup_asked = False
 
             if tw is False:
-                # skip Q2a
                 self.d2_qid = "Q3"
                 return DOMAIN2_QUESTIONS["Q3"]
 
-            # tw is True -> go Q2a unless method already included
             method = _infer_treatment_method(user_input)
             if method is not None:
                 self.d2_validated["water_treatment_method"] = method
@@ -424,22 +440,17 @@ class SurveySession:
             self.d2_qid = "Q2a"
             return DOMAIN2_QUESTIONS["Q2a"]
 
-        # ✅ Q4 hybrid gate: code-driven follow-up trigger (mapping still handled by validator/model)
         if qid == "Q4":
             if _q4_needs_followup(user_input):
                 if not self.d2_followup_asked:
                     self.d2_followup_asked = True
                     return Q4_FOLLOWUP
 
-                # still unclear after 1 follow-up -> record NA and move on
                 self._domain2_record("Q4", None)
                 self.d2_followup_asked = False
                 self._domain2_advance()
                 return self._domain2_next_question_or_complete()
 
-            # enough info -> fall through to validator path
-
-        # For all other Domain2 questions, use validator to decide OK/follow-up/give-up
         qtext = DOMAIN2_QUESTIONS[qid]
         v = await self.validation_agent.run(
             {
@@ -452,7 +463,7 @@ class SurveySession:
         decision = v.output if hasattr(v, "output") and v.output is not None else v.response
 
         status_raw = decision.get("status")
-        status = (status_raw or "").strip().upper()  # ✅ normalize to avoid ok/OK issues
+        status = (status_raw or "").strip().upper()
         followup = decision.get("followup")
 
         if status not in {"OK", "NEED_FOLLOWUP", "GIVE_UP"}:
@@ -470,7 +481,6 @@ class SurveySession:
             self._domain2_advance()
             return self._domain2_next_question_or_complete()
 
-        # OK
         self._domain2_record(qid, user_input)
         self.d2_followup_asked = False
 
@@ -478,13 +488,9 @@ class SurveySession:
         return self._domain2_next_question_or_complete()
 
     def _domain2_record(self, qid: str, value):
-        """
-        Store validated values in keys compatible with Domain2Data.from_answers().
-        """
         if qid == "Q1":
             self.d2_validated["water_source"] = value
         elif qid == "Q2":
-            # handled deterministically above
             pass
         elif qid == "Q2a":
             self.d2_validated["water_treatment_method"] = value
@@ -496,9 +502,6 @@ class SurveySession:
             self.d2_validated["washes_after_toilet"] = value
 
     def _domain2_advance(self):
-        """
-        Strict order: Q1 -> Q2 -> (Q2a if treats_water True and method missing) -> Q3 -> Q4 -> Q5 -> DONE
-        """
         order = ["Q1", "Q2", "Q2a", "Q3", "Q4", "Q5"]
         try:
             idx = order.index(self.d2_qid)
@@ -512,7 +515,6 @@ class SurveySession:
 
         nxt = order[idx + 1]
 
-        # Only ask Q2a if treats_water is True and method not already captured
         if nxt == "Q2a":
             if self.d2_validated.get("treats_water") is not True:
                 nxt = "Q3"
@@ -527,29 +529,73 @@ class SurveySession:
         return DOMAIN2_QUESTIONS[self.d2_qid]
 
     # -----------------------------
-    # Domain3 core flow (mirrors Domain2)
+    # Domain3 core flow
     # -----------------------------
     async def _domain3_next(self, user_input: str) -> str:
         qid = self.d3_qid
 
-        # Q2: deterministic gate to Q2a if timing unclear/vague
-        if qid == "Q2":
-            timing = _infer_event_timing(user_input)
-            if timing is None:
-                # If unclear -> send to Q2a once, then GIVE_UP (NA) and move on
-                if not self.d3_followup_asked:
-                    self.d3_followup_asked = True
-                    self.d3_qid = "Q2a"
-                    return DOMAIN3_QUESTIONS["Q2a"]
+        # Q1 hard gate: do NOT rely on validator for yes/unclear answers
+        if qid == "Q1":
+            s = _norm(user_input)
 
-                # still unclear after Q2a attempt
+            # explicit none -> record and skip Q2/Q2a
+            if s in {"none", "no", "nothing", "nothing happened"}:
+                self.d3_validated["recent_heatwave"] = False
+                self.d3_validated["recent_heavy_rain"] = False
+                self.d3_validated["recent_flood"] = False
                 self.d3_validated["most_recent_event_date"] = None
                 self.d3_validated["event_recency_days"] = None
                 self.d3_followup_asked = False
                 self.d3_qid = "Q3"
                 return DOMAIN3_QUESTIONS["Q3"]
 
-            # record timing
+            # explicit event detection
+            heat = any(k in s for k in ["heatwave", "very hot", "extreme heat", "hot weather", "heat"])
+            rain = any(k in s for k in ["heavy rain", "rainfall", "downpour", "strong rain", "monsoon"])
+            flood = any(k in s for k in ["flood", "flooding", "floodwater", "flood water", "water entered houses"])
+
+            if heat:
+                self.d3_validated["recent_heatwave"] = True
+            if rain:
+                self.d3_validated["recent_heavy_rain"] = True
+            if flood:
+                self.d3_validated["recent_flood"] = True
+
+            if heat or rain or flood:
+                self.d3_followup_asked = False
+                self.d3_qid = "Q2"
+                return DOMAIN3_QUESTIONS["Q2"]
+
+            # vague answer like "yes" / unclear weather description -> follow up once
+            if not self.d3_followup_asked:
+                self.d3_followup_asked = True
+                return "Which event(s) happened: heatwave/very hot weather, heavy rainfall, flooding, or none?"
+
+            # still unclear after one follow-up -> record NA and skip timing
+            self.d3_validated["recent_heatwave"] = None
+            self.d3_validated["recent_heavy_rain"] = None
+            self.d3_validated["recent_flood"] = None
+            self.d3_validated["most_recent_event_date"] = None
+            self.d3_validated["event_recency_days"] = None
+            self.d3_followup_asked = False
+            self.d3_qid = "Q3"
+            return DOMAIN3_QUESTIONS["Q3"]
+
+        # Q2: deterministic gate to Q2a if timing unclear/vague
+        if qid == "Q2":
+            timing = _infer_event_timing(user_input)
+            if timing is None:
+                if not self.d3_followup_asked:
+                    self.d3_followup_asked = True
+                    self.d3_qid = "Q2a"
+                    return DOMAIN3_QUESTIONS["Q2a"]
+
+                self.d3_validated["most_recent_event_date"] = None
+                self.d3_validated["event_recency_days"] = None
+                self.d3_followup_asked = False
+                self.d3_qid = "Q3"
+                return DOMAIN3_QUESTIONS["Q3"]
+
             self.d3_validated["most_recent_event_date"] = timing.get("most_recent_event_date")
             self.d3_validated["event_recency_days"] = timing.get("event_recency_days")
             self.d3_followup_asked = False
@@ -560,18 +606,15 @@ class SurveySession:
         # Q2a: must be days 0–14
         if qid == "Q2a":
             timing = _infer_event_timing(user_input)
-            # only accept days-ago here (ignore date)
             days = None
             if timing is not None:
                 days = timing.get("event_recency_days")
 
             if days is None:
-                # one retry max (validator-style)
                 if not self.d3_followup_asked:
                     self.d3_followup_asked = True
                     return "About how many days ago (0–14)?"
 
-                # give up -> NA, move on
                 self.d3_validated["event_recency_days"] = None
                 self.d3_followup_asked = False
                 self.d3_qid = "Q3"
@@ -590,7 +633,6 @@ class SurveySession:
                 if not self.d3_followup_asked:
                     self.d3_followup_asked = True
                     return "Please answer Yes or No."
-                # give up
                 self.d3_validated["water_interruption"] = None
                 self.d3_followup_asked = False
                 self.d3_qid = "DONE"
@@ -603,7 +645,8 @@ class SurveySession:
                 self.d3_qid = "Q4a"
                 return DOMAIN3_QUESTIONS["Q4a"]
 
-            # yn is False -> skip Q4a
+            self.d3_validated["extended_water_storage"] = False
+
             self.d3_qid = "DONE"
             return "SURVEY_COMPLETE"
 
@@ -614,7 +657,6 @@ class SurveySession:
                 if not self.d3_followup_asked:
                     self.d3_followup_asked = True
                     return "Please answer Yes or No."
-                # give up
                 self.d3_validated["extended_water_storage"] = None
                 self.d3_followup_asked = False
                 self.d3_qid = "DONE"
@@ -625,7 +667,7 @@ class SurveySession:
             self.d3_qid = "DONE"
             return "SURVEY_COMPLETE"
 
-        # For remaining questions (Q1, Q3), use validator
+        # Remaining questions: Q3
         qtext = DOMAIN3_QUESTIONS[qid]
         v = await self.validation_agent.run(
             {
@@ -656,7 +698,6 @@ class SurveySession:
             self._domain3_advance()
             return self._domain3_next_question_or_complete()
 
-        # OK
         self._domain3_record(qid, user_input)
         self.d3_followup_asked = False
         self._domain3_advance()
@@ -665,29 +706,33 @@ class SurveySession:
     def _domain3_record(self, qid: str, value):
         """
         Store validated values in keys compatible with Domain3Data.from_answers().
-        Note: We keep Q1 as free text for extraction to interpret multi-select events.
-              Q3 is parsed to bool when possible to reduce drift.
         """
         if qid == "Q1":
-            # Let extraction detect multi-select events; keep raw text as fallback.
-            # Optionally you could implement deterministic keyword parsing here later.
-            pass
+            parsed = _infer_domain3_events(value)
+
+            if parsed["is_none"]:
+                self.d3_validated["recent_heatwave"] = False
+                self.d3_validated["recent_heavy_rain"] = False
+                self.d3_validated["recent_flood"] = False
+            else:
+                if parsed["recent_heatwave"] is not None:
+                    self.d3_validated["recent_heatwave"] = parsed["recent_heatwave"]
+                if parsed["recent_heavy_rain"] is not None:
+                    self.d3_validated["recent_heavy_rain"] = parsed["recent_heavy_rain"]
+                if parsed["recent_flood"] is not None:
+                    self.d3_validated["recent_flood"] = parsed["recent_flood"]
+
         elif qid == "Q3":
-            self.d3_validated["community_diarrhoea_outbreak"] = _infer_yesno(value) if value is not None else None
+            self.d3_validated["community_diarrhoea_outbreak"] = (
+                _infer_yesno(value) if value is not None else None
+            )
 
     def _domain3_advance(self):
-        """
-        Strict order: Q1 -> Q2 -> (Q2a only if needed) -> Q3 -> Q4 -> (Q4a only if Q4=Yes) -> DONE
-
-        Note:
-        - Whether Q2a is asked is handled in _domain3_next (deterministic gate).
-        - Whether Q4a is asked is handled in _domain3_next (deterministic gate).
-        """
         order = ["Q1", "Q2", "Q2a", "Q3", "Q4", "Q4a"]
         try:
             idx = order.index(self.d3_qid)
         except ValueError:
-            self.d3_qid = "Q4"
+            self.d3_qid = "DONE"
             return
 
         if idx >= len(order) - 1:
@@ -711,7 +756,6 @@ class SurveySession:
         raw = result.output if hasattr(result, "output") and result.output is not None else result.response
         answers = coerce_model_output_to_dict(raw) or {}
 
-        # ✅ Domain2: override extraction drift using validated answers
         if self.domain_id == "domain2":
             for k, v in self.d2_validated.items():
                 if v is not None:
@@ -719,12 +763,10 @@ class SurveySession:
             if self.d2_validated.get("treats_water") is not None:
                 answers["treats_water"] = self.d2_validated["treats_water"]
 
-        # ✅ Domain3: override extraction drift using validated answers
         if self.domain_id == "domain3":
             for k, v in self.d3_validated.items():
                 if v is not None:
                     answers[k] = v
-            # keep explicit bools even if None in some fields
             if self.d3_validated.get("water_interruption") is not None:
                 answers["water_interruption"] = self.d3_validated["water_interruption"]
             if self.d3_validated.get("extended_water_storage") is not None:
@@ -742,21 +784,21 @@ class SurveySession:
     def _save_results(self):
         if not self.result_data:
             return
-    
+
         output_dir = Path("survey_results")
         output_dir.mkdir(exist_ok=True)
-    
+
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         output_file = output_dir / f"{self.output_prefix}_{timestamp}.json"
-    
+
         summary = self.result_data.get_risk_summary()
         output_data = {
             "timestamp": datetime.now().isoformat(),
             "domain": self.domain_name,
-            "data": self.result_data.model_dump(mode="json"),  # ✅ FIX
+            "data": self.result_data.model_dump(mode="json"),
             "summary": summary,
         }
-    
+
         with open(output_file, "w", encoding="utf-8") as f:
             json.dump(output_data, f, indent=2, ensure_ascii=False)
 
@@ -788,7 +830,7 @@ class SurveySession:
                 if x is None:
                     return "NA"
                 return str(x)
-        
+
             mapping = {
                 "recent_heatwave": _v(summary.get("recent_heatwave")),
                 "recent_heavy_rain": _v(summary.get("recent_heavy_rain")),
@@ -800,16 +842,14 @@ class SurveySession:
                 "extended_water_storage": _v(summary.get("extended_water_storage")),
                 "risk_multiplier": _v(summary.get("risk_multiplier")),
             }
-        
-            # ✅ Support both {key} and {{key}} templates
+
             text = self.completion_template
             for k, val in mapping.items():
-                text = text.replace(f"{{{{{k}}}}}", str(val))  # replaces {{key}}
-                text = text.replace(f"{{{k}}}", str(val))      # replaces {key}
-        
+                text = text.replace(f"{{{{{k}}}}}", str(val))
+                text = text.replace(f"{{{k}}}", str(val))
+
             return text
 
-        # ✅ Domain1 remains template-driven (stable)
         return self.completion_template.format(
             total_children=summary.get("total_children", "Unknown"),
             high_risk_age_children=summary.get("high_risk_age_children", "Unknown"),
@@ -826,9 +866,6 @@ class SurveySession:
         )
 
 
-# ---------------------------------------------------------
-# sessions keyed by (session_id, domain_id) to avoid cross-domain overwrite
-# ---------------------------------------------------------
 sessions = {}
 
 
@@ -936,3 +973,5 @@ if __name__ == "__main__":
         show_error=True,
         theme=gr.themes.Soft(),
     )
+
+    

@@ -20,7 +20,7 @@ Design goals
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 from typing import Any, Dict, Literal, Optional
 
 from pydantic import BaseModel, Field
@@ -34,7 +34,6 @@ _NA_STRINGS = {
     "na",
     "n/a",
     "null",
-    "none",
     "unknown",
     "dont know",
     "don't know",
@@ -60,10 +59,6 @@ def _to_bool_or_none(x: Any) -> Optional[bool]:
     if s in {"1", "true", "t", "yes", "y", "yeah", "yup"}:
         return True
     if s in {"0", "false", "f", "no", "n", "nope"}:
-        return False
-
-    # soft patterns (avoid over-eager True)
-    if any(k in s for k in ["no", "none", "not"]):
         return False
 
     return None
@@ -211,11 +206,13 @@ class Domain3Data(BaseModel):
         }
 
     @classmethod
-    def from_answers(cls, answers: Dict[str, Any], *, assessment_date: Optional[date] = None) -> "Domain3Data":
+    def from_answers(
+        cls, answers: Dict[str, Any], *, assessment_date: Optional[date] = None
+    ) -> "Domain3Data":
         """
         Create Domain3Data from extraction JSON.
 
-        assessment_date: lets the app set a trusted date (preferred over LLM inference).
+        assessment_date: lets the app set a trusted date.
         """
         ad = assessment_date or date.today()
 
@@ -226,28 +223,29 @@ class Domain3Data(BaseModel):
 
         # Backward-compatible aliases (if needed)
         heat = heat if heat is not None else answers.get("heatwave")
-        rain = rain if rain is not None else answers.get("heavy_rain", answers.get("heavy_rainfall"))
+        rain = rain if rain is not None else answers.get(
+            "heavy_rain", answers.get("heavy_rainfall")
+        )
         flood = flood if flood is not None else answers.get("flood")
 
-        recency = answers.get("event_recency_days", answers.get("days_since_event", answers.get("days_ago")))
+        heat_b = _to_bool_or_none(heat)
+        rain_b = _to_bool_or_none(rain)
+        flood_b = _to_bool_or_none(flood)
+
+        recency = answers.get(
+            "event_recency_days",
+            answers.get("days_since_event", answers.get("days_ago")),
+        )
         recency_days = _to_int_or_none(recency, 0, 14)
 
         event_date = answers.get("most_recent_event_date", answers.get("event_date"))
         parsed_event_date = _parse_iso_date_or_none(event_date)
 
-        # If user didn't provide date but did provide days-ago, derive date for logging
-        # BUT: only do this if at least one event flag is True.
-        heat_b = _to_bool_or_none(heat)
-        rain_b = _to_bool_or_none(rain)
-        flood_b = _to_bool_or_none(flood)
-        any_event_true = any(v is True for v in [heat_b, rain_b, flood_b])
-
-        if parsed_event_date is None and recency_days is not None and any_event_true:
-            parsed_event_date = ad - timedelta(days=recency_days)
-
         outbreak = answers.get("community_diarrhoea_outbreak")
         if outbreak is None:
-            outbreak = answers.get("recent_diarrhoea_outbreak", answers.get("diarrhoea_outbreak"))
+            outbreak = answers.get(
+                "recent_diarrhoea_outbreak", answers.get("diarrhoea_outbreak")
+            )
 
         interruption = answers.get("water_interruption")
         if interruption is None:
@@ -257,15 +255,24 @@ class Domain3Data(BaseModel):
         if storage is None:
             storage = answers.get("longer_water_storage")
 
+        outbreak_b = _to_bool_or_none(outbreak)
+        interruption_b = _to_bool_or_none(interruption)
+        storage_b = _to_bool_or_none(storage)
+
+        # Q4a only makes sense if Q4 is True
+        if interruption_b is not True:
+            storage_b = None
+
         return cls(
             recent_heatwave=heat_b,
             recent_heavy_rain=rain_b,
             recent_flood=flood_b,
             most_recent_event_date=parsed_event_date,
             event_recency_days=recency_days,
-            community_diarrhoea_outbreak=_to_bool_or_none(outbreak),
-            water_interruption=_to_bool_or_none(interruption),
-            extended_water_storage=_to_bool_or_none(storage),
+            community_diarrhoea_outbreak=outbreak_b,
+            water_interruption=interruption_b,
+            extended_water_storage=storage_b,
             assessment_date=ad,
         )
+
         
