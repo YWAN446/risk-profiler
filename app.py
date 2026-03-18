@@ -1,6 +1,6 @@
 """
 Risk Profiler Survey Bot - Gradio Web Interface
-Multi-domain: Domain 1 + Domain 2 + Domain 3
+Multi-domain: Domain 1 + Domain 2 + Domain 3 + Overall Scoring
 """
 import json
 from pathlib import Path
@@ -16,20 +16,25 @@ from agents.domain1_agent import (
 from models.domain1 import Domain1Data
 
 from agents.domain2_agent import (
-    get_domain2_conversation_agent,   # optional (kept for compatibility)
-    get_domain2_validation_agent,     # used
-    get_domain2_extraction_agent,     # used
+    get_domain2_conversation_agent,
+    get_domain2_validation_agent,
+    get_domain2_extraction_agent,
 )
 from models.domain2 import Domain2SurveyDeps, Domain2Data
 
-# Domain 3
 from agents.domain3_agent import (
-    get_domain3_conversation_agent,   # optional (kept for compatibility)
-    get_domain3_validation_agent,     # used
-    get_domain3_next_step_agent,      # add
-    get_domain3_extraction_agent,     # used
+    get_domain3_conversation_agent,
+    get_domain3_validation_agent,
+    get_domain3_next_step_agent,
+    get_domain3_extraction_agent,
 )
 from models.domain3 import Domain3SurveyDeps, Domain3Data
+
+from overall_scoring.overall_scoring import (
+    list_result_files,
+    generate_overall_result,
+    save_overall_result,
+)
 
 from util import coerce_model_output_to_dict
 
@@ -70,7 +75,7 @@ DOMAIN3_QUESTIONS = {
 }
 
 
-_YES = {"yes", "y", "yeah", "yup", "true", "1"}
+_YES = {"yes", "y", "yeah", "yup", "yep", "true", "1"}
 _NO = {"no", "n", "nope", "false", "0"}
 
 
@@ -79,9 +84,6 @@ def _norm(s) -> str:
 
 
 def _infer_yesno(user_answer: str):
-    """
-    Return True/False/None based on yes/no tokens.
-    """
     s = _norm(user_answer)
     if not s:
         return None
@@ -100,12 +102,6 @@ def _infer_yesno(user_answer: str):
 
 
 def _infer_treats_water(user_answer: str):
-    """
-    Deterministic inference for Domain2 Q2:
-    - Mentioning a method counts as YES
-    - Else parse yes/no tokens
-    - Else None
-    """
     s = _norm(user_answer)
     if any(
         k in s
@@ -142,10 +138,6 @@ def _infer_treats_water(user_answer: str):
 
 
 def _infer_treatment_method(user_answer: str):
-    """
-    Extract method if user includes it in Q2 answer (e.g., 'yes, boil').
-    Return one of: 'boil'/'filter'/'chlorine' or None.
-    """
     s = _norm(user_answer)
     if any(k in s for k in ["boil", "boiled", "boiling"]):
         return "boil"
@@ -156,19 +148,10 @@ def _infer_treatment_method(user_answer: str):
     return None
 
 
-# -----------------------------
-# Domain 2 Q4 hybrid gate
-# -----------------------------
 Q4_FOLLOWUP = "Is it usually soap and water, water only, or no designated place?"
 
 
 def _q4_needs_followup(user_answer: str) -> bool:
-    """
-    Domain2 Q4 needs a follow-up if the answer does NOT contain enough info to map to:
-    - soap+water
-    - water only
-    - none
-    """
     s = _norm(user_answer)
     if not s:
         return True
@@ -197,12 +180,6 @@ def _q4_needs_followup(user_answer: str) -> bool:
 
 
 def _infer_event_timing(user_answer: str):
-    """
-    Domain3 Q2 parsing helper:
-    - If ISO date (YYYY-MM-DD) -> return {"most_recent_event_date": "...", "event_recency_days": None}
-    - If days-ago integer 0–14 -> return {"most_recent_event_date": None, "event_recency_days": int}
-    - Else -> return None
-    """
     s = _norm(user_answer)
     if not s:
         return None
@@ -225,53 +202,6 @@ def _infer_event_timing(user_answer: str):
             return {"most_recent_event_date": None, "event_recency_days": d}
 
     return None
-
-
-def _infer_domain3_events(user_answer: str):
-    """
-    Deterministically parse Domain3 Q1 multi-select events.
-
-    Returns:
-        {
-            "recent_heatwave": bool | None,
-            "recent_heavy_rain": bool | None,
-            "recent_flood": bool | None,
-            "is_none": bool,
-            "has_any_specific_event": bool,
-        }
-    """
-    s = _norm(user_answer)
-    if not s:
-        return {
-            "recent_heatwave": None,
-            "recent_heavy_rain": None,
-            "recent_flood": None,
-            "is_none": False,
-            "has_any_specific_event": False,
-        }
-
-    if s in {"none", "no", "nothing", "nothing happened"}:
-        return {
-            "recent_heatwave": False,
-            "recent_heavy_rain": False,
-            "recent_flood": False,
-            "is_none": True,
-            "has_any_specific_event": False,
-        }
-
-    heat = any(k in s for k in ["heatwave", "very hot", "extreme heat", "hot weather", "heat"])
-    rain = any(k in s for k in ["heavy rain", "rainfall", "downpour", "strong rain", "monsoon"])
-    flood = any(k in s for k in ["flood", "flooding", "floodwater", "flood water", "water entered houses"])
-
-    has_any = any([heat, rain, flood])
-
-    return {
-        "recent_heatwave": True if heat else None,
-        "recent_heavy_rain": True if rain else None,
-        "recent_flood": True if flood else None,
-        "is_none": False,
-        "has_any_specific_event": has_any,
-    }
 
 
 class SurveySession:
@@ -406,9 +336,6 @@ class SurveySession:
 
         return agent_response
 
-    # -----------------------------
-    # Domain2 core flow
-    # -----------------------------
     async def _domain2_next(self, user_input: str) -> str:
         qid = self.d2_qid
 
@@ -461,7 +388,6 @@ class SurveySession:
         )
 
         decision = v.output if hasattr(v, "output") and v.output is not None else v.response
-
         status_raw = decision.get("status")
         status = (status_raw or "").strip().upper()
         followup = decision.get("followup")
@@ -483,7 +409,6 @@ class SurveySession:
 
         self._domain2_record(qid, user_input)
         self.d2_followup_asked = False
-
         self._domain2_advance()
         return self._domain2_next_question_or_complete()
 
@@ -528,17 +453,12 @@ class SurveySession:
             return "SURVEY_COMPLETE"
         return DOMAIN2_QUESTIONS[self.d2_qid]
 
-    # -----------------------------
-    # Domain3 core flow
-    # -----------------------------
     async def _domain3_next(self, user_input: str) -> str:
         qid = self.d3_qid
 
-        # Q1 hard gate: do NOT rely on validator for yes/unclear answers
         if qid == "Q1":
             s = _norm(user_input)
 
-            # explicit none -> record and skip Q2/Q2a
             if s in {"none", "no", "nothing", "nothing happened"}:
                 self.d3_validated["recent_heatwave"] = False
                 self.d3_validated["recent_heavy_rain"] = False
@@ -549,7 +469,6 @@ class SurveySession:
                 self.d3_qid = "Q3"
                 return DOMAIN3_QUESTIONS["Q3"]
 
-            # explicit event detection
             heat = any(k in s for k in ["heatwave", "very hot", "extreme heat", "hot weather", "heat"])
             rain = any(k in s for k in ["heavy rain", "rainfall", "downpour", "strong rain", "monsoon"])
             flood = any(k in s for k in ["flood", "flooding", "floodwater", "flood water", "water entered houses"])
@@ -566,12 +485,10 @@ class SurveySession:
                 self.d3_qid = "Q2"
                 return DOMAIN3_QUESTIONS["Q2"]
 
-            # vague answer like "yes" / unclear weather description -> follow up once
             if not self.d3_followup_asked:
                 self.d3_followup_asked = True
                 return "Which event(s) happened: heatwave/very hot weather, heavy rainfall, flooding, or none?"
 
-            # still unclear after one follow-up -> record NA and skip timing
             self.d3_validated["recent_heatwave"] = None
             self.d3_validated["recent_heavy_rain"] = None
             self.d3_validated["recent_flood"] = None
@@ -581,7 +498,6 @@ class SurveySession:
             self.d3_qid = "Q3"
             return DOMAIN3_QUESTIONS["Q3"]
 
-        # Q2: deterministic gate to Q2a if timing unclear/vague
         if qid == "Q2":
             timing = _infer_event_timing(user_input)
             if timing is None:
@@ -599,11 +515,9 @@ class SurveySession:
             self.d3_validated["most_recent_event_date"] = timing.get("most_recent_event_date")
             self.d3_validated["event_recency_days"] = timing.get("event_recency_days")
             self.d3_followup_asked = False
-
             self.d3_qid = "Q3"
             return DOMAIN3_QUESTIONS["Q3"]
 
-        # Q2a: must be days 0–14
         if qid == "Q2a":
             timing = _infer_event_timing(user_input)
             days = None
@@ -616,6 +530,7 @@ class SurveySession:
                     return "About how many days ago (0–14)?"
 
                 self.d3_validated["event_recency_days"] = None
+                self.d3_validated["most_recent_event_date"] = None
                 self.d3_followup_asked = False
                 self.d3_qid = "Q3"
                 return DOMAIN3_QUESTIONS["Q3"]
@@ -626,7 +541,6 @@ class SurveySession:
             self.d3_qid = "Q3"
             return DOMAIN3_QUESTIONS["Q3"]
 
-        # Q4: if YES -> go Q4a; if NO -> skip Q4a
         if qid == "Q4":
             yn = _infer_yesno(user_input)
             if yn is None:
@@ -646,11 +560,9 @@ class SurveySession:
                 return DOMAIN3_QUESTIONS["Q4a"]
 
             self.d3_validated["extended_water_storage"] = False
-
             self.d3_qid = "DONE"
             return "SURVEY_COMPLETE"
 
-        # Q4a: Yes/No then complete
         if qid == "Q4a":
             yn = _infer_yesno(user_input)
             if yn is None:
@@ -667,7 +579,6 @@ class SurveySession:
             self.d3_qid = "DONE"
             return "SURVEY_COMPLETE"
 
-        # Remaining questions: Q3
         qtext = DOMAIN3_QUESTIONS[qid]
         v = await self.validation_agent.run(
             {
@@ -678,7 +589,6 @@ class SurveySession:
         )
 
         decision = v.output if hasattr(v, "output") and v.output is not None else v.response
-
         status_raw = decision.get("status")
         status = (status_raw or "").strip().upper()
         followup = decision.get("followup")
@@ -704,25 +614,7 @@ class SurveySession:
         return self._domain3_next_question_or_complete()
 
     def _domain3_record(self, qid: str, value):
-        """
-        Store validated values in keys compatible with Domain3Data.from_answers().
-        """
-        if qid == "Q1":
-            parsed = _infer_domain3_events(value)
-
-            if parsed["is_none"]:
-                self.d3_validated["recent_heatwave"] = False
-                self.d3_validated["recent_heavy_rain"] = False
-                self.d3_validated["recent_flood"] = False
-            else:
-                if parsed["recent_heatwave"] is not None:
-                    self.d3_validated["recent_heatwave"] = parsed["recent_heatwave"]
-                if parsed["recent_heavy_rain"] is not None:
-                    self.d3_validated["recent_heavy_rain"] = parsed["recent_heavy_rain"]
-                if parsed["recent_flood"] is not None:
-                    self.d3_validated["recent_flood"] = parsed["recent_flood"]
-
-        elif qid == "Q3":
+        if qid == "Q3":
             self.d3_validated["community_diarrhoea_outbreak"] = (
                 _infer_yesno(value) if value is not None else None
             )
@@ -905,9 +797,177 @@ async def chat(message: str, history: list, session_id: str, domain_id: str):
     return history
 
 
+def _basename(path_str: str | None) -> str:
+    if not path_str:
+        return "NA"
+    return Path(path_str).name
+
+
+def _format_overall_result(result: dict, saved_path: str | None = None) -> str:
+    if "error" in result:
+        errors = result["error"]
+        if isinstance(errors, list):
+            error_html = "".join(f"<li>{e}</li>" for e in errors)
+        else:
+            error_html = f"<li>{errors}</li>"
+
+        return f"""
+        <div style="padding:18px; border:1px solid #f3c2c2; border-radius:16px; background:#fff7f7;">
+            <h2 style="margin-top:0; color:#b42318;">Overall Scoring Error</h2>
+            <ul style="margin-bottom:0;">{error_html}</ul>
+        </div>
+        """
+
+    scores = result.get("scores", {})
+    selected = result.get("selected_files", {})
+    interpretation = result.get("interpretation", "")
+    recommendations = result.get("recommendations", [])
+    highlights = result.get("domain_highlights", {})
+
+    d1 = scores.get("domain1", "NA")
+    d2 = scores.get("domain2", "NA")
+    baseline = scores.get("baseline", "NA")
+    mult = scores.get("multiplier", "NA")
+    final = scores.get("final_score", "NA")
+    risk_level = scores.get("risk_level", "NA")
+
+    d1_highlights = highlights.get("domain1", [])
+    d2_highlights = highlights.get("domain2", [])
+    d3_highlights = highlights.get("domain3", [])
+
+    def _bullets(items):
+        if not items:
+            return "<li>NA</li>"
+        return "".join(f"<li>{x}</li>" for x in items)
+
+    if risk_level == "Low":
+        level_color = "#067647"
+        level_bg = "#ecfdf3"
+    elif risk_level == "Moderate":
+        level_color = "#b54708"
+        level_bg = "#fffaeb"
+    else:
+        level_color = "#b42318"
+        level_bg = "#fef3f2"
+
+    saved_html = f"""
+    <div style="margin-top:20px;">
+        <h3 style="margin-bottom:8px;">Saved Output</h3>
+        <div style="padding:10px 12px; border:1px solid #e5e7eb; border-radius:10px; background:#f9fafb; font-family:monospace; font-size:13px;">
+            {Path(saved_path).name}
+        </div>
+    </div>
+    """ if saved_path else ""
+
+    return f"""
+    <div style="
+        background:white;
+        border:1px solid #e5e7eb;
+        border-radius:18px;
+        padding:24px;
+        box-shadow:0 1px 3px rgba(0,0,0,0.06);
+        line-height:1.55;
+    ">
+        <h2 style="margin-top:0; margin-bottom:18px;">Overall Risk Result</h2>
+
+        <div style="display:flex; gap:16px; flex-wrap:wrap; margin-bottom:24px;">
+            <div style="
+                flex:1;
+                min-width:220px;
+                padding:18px;
+                border-radius:16px;
+                border:1px solid #e5e7eb;
+                background:#f8fafc;
+            ">
+                <div style="font-size:13px; color:#667085; margin-bottom:6px;">Final Adjusted Score</div>
+                <div style="font-size:32px; font-weight:700; color:#101828;">{final}</div>
+            </div>
+
+            <div style="
+                flex:1;
+                min-width:220px;
+                padding:18px;
+                border-radius:16px;
+                border:1px solid #e5e7eb;
+                background:{level_bg};
+            ">
+                <div style="font-size:13px; color:#667085; margin-bottom:6px;">Risk Level</div>
+                <div style="font-size:30px; font-weight:700; color:{level_color};">{risk_level}</div>
+            </div>
+        </div>
+
+        <div style="margin-bottom:20px;">
+            <h3 style="margin-bottom:8px;">Selected Files</h3>
+            <ul>
+                <li><b>Domain 1:</b> {_basename(selected.get("domain1"))}</li>
+                <li><b>Domain 2:</b> {_basename(selected.get("domain2"))}</li>
+                <li><b>Domain 3:</b> {_basename(selected.get("domain3"))}</li>
+            </ul>
+        </div>
+
+        <div style="margin-bottom:20px;">
+            <h3 style="margin-bottom:8px;">Score Summary</h3>
+            <ul>
+                <li><b>Domain 1 weighted score:</b> {d1}</li>
+                <li><b>Domain 2 weighted score:</b> {d2}</li>
+                <li><b>Baseline score:</b> {baseline}</li>
+                <li><b>Domain 3 multiplier:</b> {mult}</li>
+                <li><b>Final adjusted score:</b> {final}</li>
+                <li><b>Risk level:</b> {risk_level}</li>
+            </ul>
+        </div>
+
+        <div style="margin-bottom:20px;">
+            <h3 style="margin-bottom:8px;">Formula</h3>
+            <ul>
+                <li><b>Baseline = {d1} + {d2} = {baseline}</b></li>
+                <li><b>Final adjusted score = {baseline} × {mult} = {final}</b></li>
+            </ul>
+        </div>
+
+        <div style="margin-bottom:20px;">
+            <h3 style="margin-bottom:8px;">Interpretation</h3>
+            <p style="margin-top:0;">{interpretation}</p>
+        </div>
+
+        <div style="margin-bottom:20px;">
+            <h3 style="margin-bottom:8px;">Domain Highlights</h3>
+
+            <p style="margin-bottom:6px;"><b>Domain 1 - Demographics &amp; Vulnerability</b></p>
+            <ul>{_bullets(d1_highlights)}</ul>
+
+            <p style="margin-bottom:6px;"><b>Domain 2 - WASH</b></p>
+            <ul>{_bullets(d2_highlights)}</ul>
+
+            <p style="margin-bottom:6px;"><b>Domain 3 - Temporal / Seasonal</b></p>
+            <ul>{_bullets(d3_highlights)}</ul>
+        </div>
+
+        <div>
+            <h3 style="margin-bottom:8px;">Short Recommendations</h3>
+            <ul>{_bullets(recommendations)}</ul>
+        </div>
+
+        {saved_html}
+    </div>
+    """
+
+
+def _get_overall_choices():
+    files = list_result_files()
+
+    d1 = [(Path(f).name, f) for f in files.get("domain1", [])]
+    d2 = [(Path(f).name, f) for f in files.get("domain2", [])]
+    d3 = [(Path(f).name, f) for f in files.get("domain3", [])]
+
+    return d1, d2, d3
+
+
 def create_app():
     ui_intro = _read_text(PROMPTS_DIR / "ui_intro.md")
     ui_instructions = _read_text(PROMPTS_DIR / "ui_instructions.md")
+
+    initial_d1_choices, initial_d2_choices, initial_d3_choices = _get_overall_choices()
 
     with gr.Blocks(title="Risk Profiler Survey Bot") as app:
         gr.Markdown(ui_intro)
@@ -919,28 +979,68 @@ def create_app():
                 ("Domain 1 - Demographics & Vulnerability Factors", "domain1"),
                 ("Domain 2 - WASH (Water, Sanitation, Handwashing)", "domain2"),
                 ("Domain 3 - Temporal / Seasonal Factors", "domain3"),
+                ("Overall Scoring", "overall"),
             ],
             value="domain1",
             label="Select Domain",
         )
 
-        chatbot = gr.Chatbot(label="Survey Conversation", height=450)
+        # -----------------------------
+        # Survey UI group
+        # -----------------------------
+        with gr.Group(visible=True) as survey_group:
+            chatbot = gr.Chatbot(label="Survey Conversation", height=450)
 
-        with gr.Row():
-            msg = gr.Textbox(
-                placeholder="Type your answer here and press Enter...",
-                scale=4,
-                show_label=False,
-            )
-            submit_btn = gr.Button("Send", variant="primary", scale=1)
+            with gr.Row():
+                msg = gr.Textbox(
+                    placeholder="Type your answer here and press Enter...",
+                    scale=4,
+                    show_label=False,
+                )
+                submit_btn = gr.Button("Send", variant="primary", scale=1)
 
-        with gr.Row():
-            new_survey_btn = gr.Button("New Survey", variant="secondary")
-            clear_btn = gr.Button("Clear Chat", variant="secondary")
+            with gr.Row():
+                new_survey_btn = gr.Button("New Survey", variant="secondary")
+                clear_btn = gr.Button("Clear Chat", variant="secondary")
+
+        # -----------------------------
+        # Overall scoring UI group
+        # -----------------------------
+        with gr.Group(visible=False) as overall_group:
+            gr.Markdown("## Overall Scoring\nSelect one result file from each domain, then generate the final overall result.")
+
+            with gr.Row():
+                overall_d1_file = gr.Dropdown(
+                    choices=initial_d1_choices,
+                    value=initial_d1_choices[0][1] if initial_d1_choices else None,
+                    label="Select Domain 1 Result",
+                    interactive=True,
+                )
+                overall_d2_file = gr.Dropdown(
+                    choices=initial_d2_choices,
+                    value=initial_d2_choices[0][1] if initial_d2_choices else None,
+                    label="Select Domain 2 Result",
+                    interactive=True,
+                )
+                overall_d3_file = gr.Dropdown(
+                    choices=initial_d3_choices,
+                    value=initial_d3_choices[0][1] if initial_d3_choices else None,
+                    label="Select Domain 3 Result",
+                    interactive=True,
+                )
+
+            with gr.Row():
+                refresh_overall_btn = gr.Button("Refresh Result Files", variant="secondary")
+                overall_generate_btn = gr.Button("Generate Overall Result", variant="primary")
+
+            overall_output = gr.HTML("<div>Select files and click <b>Generate Overall Result</b>.</div>")
 
         gr.Markdown(ui_instructions)
 
         async def handle_submit(message, history, session_id, domain_id):
+            if domain_id == "overall":
+                return "", history
+
             if not history:
                 k = (session_id, domain_id)
                 sessions[k] = SurveySession(domain_id=domain_id)
@@ -951,15 +1051,95 @@ def create_app():
             return "", result
 
         async def handle_new_survey(domain_id):
+            if domain_id == "overall":
+                return [], datetime.now().strftime("%Y%m%d%H%M%S%f")
+
             new_session_id = datetime.now().strftime("%Y%m%d%H%M%S%f")
             history = await start_survey(new_session_id, domain_id)
             return history, new_session_id
 
-        msg.submit(handle_submit, inputs=[msg, chatbot, session_id, domain_select], outputs=[msg, chatbot])
-        submit_btn.click(handle_submit, inputs=[msg, chatbot, session_id, domain_select], outputs=[msg, chatbot])
+        def refresh_overall_choices():
+            d1, d2, d3 = _get_overall_choices()
+            return (
+                gr.update(choices=d1, value=d1[0][1] if d1 else None),
+                gr.update(choices=d2, value=d2[0][1] if d2 else None),
+                gr.update(choices=d3, value=d3[0][1] if d3 else None),
+            )
 
-        new_survey_btn.click(handle_new_survey, inputs=[domain_select], outputs=[chatbot, session_id])
+        def toggle_mode(domain_id):
+            if domain_id == "overall":
+                d1, d2, d3 = _get_overall_choices()
+                return (
+                    gr.update(visible=False),
+                    gr.update(visible=True),
+                    gr.update(choices=d1, value=d1[0][1] if d1 else None),
+                    gr.update(choices=d2, value=d2[0][1] if d2 else None),
+                    gr.update(choices=d3, value=d3[0][1] if d3 else None),
+                    [],
+                )
+
+            return (
+                gr.update(visible=True),
+                gr.update(visible=False),
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                [],
+            )
+
+        def handle_generate_overall(d1_file, d2_file, d3_file):
+            if not d1_file or not d2_file or not d3_file:
+                return "## Overall Scoring Error\n\nPlease select one file from each domain."
+
+            result = generate_overall_result(d1_file, d2_file, d3_file)
+
+            if "error" in result:
+                return _format_overall_result(result)
+
+            saved_path = save_overall_result(result)
+            return _format_overall_result(result, saved_path=saved_path)
+
+        msg.submit(
+            handle_submit,
+            inputs=[msg, chatbot, session_id, domain_select],
+            outputs=[msg, chatbot],
+        )
+        submit_btn.click(
+            handle_submit,
+            inputs=[msg, chatbot, session_id, domain_select],
+            outputs=[msg, chatbot],
+        )
+
+        new_survey_btn.click(
+            handle_new_survey,
+            inputs=[domain_select],
+            outputs=[chatbot, session_id],
+        )
         clear_btn.click(lambda: [], outputs=[chatbot])
+
+        domain_select.change(
+            toggle_mode,
+            inputs=[domain_select],
+            outputs=[
+                survey_group,
+                overall_group,
+                overall_d1_file,
+                overall_d2_file,
+                overall_d3_file,
+                chatbot,
+            ],
+        )
+
+        refresh_overall_btn.click(
+            refresh_overall_choices,
+            outputs=[overall_d1_file, overall_d2_file, overall_d3_file],
+        )
+
+        overall_generate_btn.click(
+            handle_generate_overall,
+            inputs=[overall_d1_file, overall_d2_file, overall_d3_file],
+            outputs=[overall_output],
+        )
 
     return app
 
