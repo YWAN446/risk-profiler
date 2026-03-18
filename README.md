@@ -17,6 +17,7 @@ The tool supports both a **command-line interface (CLI)** and a **web-based chat
 - Web-based chat interface (Gradio)
 - Command-line survey mode
 - Editable survey prompts via Markdown files
+- Integrated overall risk scoring across domains
 
 ---
 
@@ -53,38 +54,49 @@ python main.py
 
 # Risk Domains
 
-The Risk Profiler collects information across three domains, each representing a different category of risk factors.
+The Risk Profiler organizes risk factors into three domains. These domains are not interpreted independently. Instead, they serve as inputs to the Overall Scoring module, which produces a final household risk assessment.
 
 ## Domain 1 — Demographics & Vulnerability Factors
 
 Weight: 10%
 
-This domain captures household demographic and biological vulnerability factors, especially those related to young children.
+Captures household demographic and biological vulnerability factors, especially for young children.
 
-Key variables include:
+Key variables:
+
 	•	Number of children under 5 years old
-	•	Child age (in months) to identify vulnerability windows
+	
+	•	Child age (in months)
+	
 	•	Signs of child malnutrition
+	
 	•	Presence of elderly household members
-	•	Presence of immunocompromised household members
+	
+	•	Presence of immunocompromised members
+	
 	•	Primary caregiver of young children
 
 ## Domain 2 — WASH (Water, Sanitation, and Hygiene)
 
 Weight: 20%
 
-This domain collects information about household water sources, sanitation infrastructure, and hygiene behaviors.
+Captures household water, sanitation, and hygiene conditions.
 
-Key variables include:
-	•	Primary drinking water source
-	•	Whether drinking water is treated
-	•	Water treatment method (e.g., boiling)
-	•	Type of toilet facility
-	•	Availability of a handwashing station
-	•	Presence of soap at the handwashing location
-	•	Handwashing frequency after toilet use
+Key variables:
 
-These indicators are commonly used in global health and WASH risk assessments.
+	•	Drinking water source
+
+	•	Water treatment behavior
+
+	•	Water treatment method
+
+	•	Toilet facility type
+
+	•	Handwashing station availability
+
+	•	Soap availability
+
+	•	Handwashing frequency
 
 ⸻
 
@@ -92,16 +104,68 @@ These indicators are commonly used in global health and WASH risk assessments.
 
 Weight: 20%
 
-This domain captures recent environmental events and community health signals that may increase the risk of diarrheal disease.
+Captures recent environmental and community-level risk signals.
 
-Key variables include:
-	•	Recent extreme weather events (heatwave, heavy rainfall, flooding)
-	•	Timing of the most recent event
-	•	Reports of diarrhoea in the community
-	•	Household water supply interruptions
-	•	Whether water storage behavior changed due to interruptions
+Key variables:
 
-These questions help identify short-term environmental exposure risks.
+	•	Recent extreme weather events (heatwave, rainfall, flooding)
+	
+	•	Timing of most recent event
+	
+	•	Community diarrhoea reports
+	
+	•	Water supply interruptions
+	
+	•	Changes in water storage behavior
+
+## Overall Scoring
+
+The Overall Scoring module is the primary output layer of the system. It integrates all domain inputs into a single interpretable risk score.
+
+---
+
+### Scoring Logic
+
+The final score is computed in two steps:
+
+1. **Baseline Risk (Long-term)**
+Baseline = Domain 1 score + Domain 2 score
+2. **Adjusted Risk (Short-term multiplier)**
+Final Score = Baseline × Domain 3 multiplier
+
+This design reflects:
+- **Domain 1 + 2 → structural vulnerability**
+- **Domain 3 → short-term environmental shock**
+
+---
+
+### Interpretation Framework
+
+Domain 1 + Domain 2 → Structural vulnerability
+
+Domain 3 → Short-term environmental shock
+
+Final Score → Combined risk assessment
+
+---
+
+### Output Components
+
+The system generates:
+
+	•	Final adjusted risk score
+
+	•	Risk level classification (Low / Moderate / High)
+
+	•	Score breakdown with explicit formula
+
+	•	Interpretation of combined risk
+
+	•	Domain-specific highlights
+
+	•	Short actionable recommendations
+
+---
 
 # Project Structure
 
@@ -116,12 +180,15 @@ risk-profiler/
 │   ├── domain2_agent.py
 │   └── domain3_agent.py
 │
-├── models/                    # Pydantic data models and scoring logic
+├── models/                    # Pydantic models + scoring logic
 │   ├── domain1.py
 │   ├── domain2.py
 │   └── domain3.py
 │
-├── prompts/                   # Editable prompt templates
+├── overall_scoring/           # Cross-domain scoring module
+│   └── overall_scoring.py
+│
+├── prompts/                   # Prompt templates
 │   ├── conversation_system_prompt.md
 │   ├── survey_questions_domain1.md
 │   ├── survey_questions_domain2.md
@@ -129,7 +196,7 @@ risk-profiler/
 │   ├── extraction_system_prompt.md
 │   └── validation_system_prompt.md
 │
-├── survey_results/            # Saved JSON survey outputs
+├── survey_results/            # Saved JSON outputs
 │
 ├── requirements.txt
 └── .env.example
@@ -137,31 +204,44 @@ risk-profiler/
 
 # Customizing Prompts
 
-Survey prompts are stored as markdown files in the `prompts/` directory for easy editing:
+All survey logic is controlled via Markdown prompts in the prompts/ directory:
 
-- **conversation_system_prompt.md** - Defines the agent's tone, interaction style, and survey administration rules
-- **survey_questions.md** - Contains the exact wording for all survey questions (parsed at runtime)
-- **extraction_system_prompt.md** - Instructions for extracting structured data from conversations
-- **validation_system_prompt.md** - Rules for validating answers and generating follow-up questions
+	•	conversation_system_prompt.md — interaction style
+
+	•	survey_questions_*.md — survey content
+
+	•	extraction_system_prompt.md — structured data extraction
+
+	•	validation_system_prompt.md — answer validation + follow-ups
 
 # Output
 
-Survey responses are automatically saved as structured JSON files in the survey_results/ directory.
+Survey responses are saved as structured JSON files in survey_results/.
 
-Example output fields include:
-	•	household demographics
+Outputs include:
+
+	•	Household demographics
+
 	•	WASH indicators
-	•	environmental exposures
-	•	calculated domain risk scores
-	•	final aggregated risk score
+
+	•	Environmental exposures
+
+	•	Domain-level risk scores
+
+	•	Final aggregated risk score
 
 ## Future Improvements
 
 Planned extensions for the system include:
-	•	Integrated multi-domain scoring framework
+
+	•	More personalized recommendation generation
+
 	•	Improved follow-up question logic
-	•	Survey response validation improvements
-	•	Dashboard for visualizing risk distributions
+
+	•	Enhanced validation robustness
+
+	•	Dashboard for population-level analysis
+
 	•	Integration with epidemiological risk models
 
 ## License
